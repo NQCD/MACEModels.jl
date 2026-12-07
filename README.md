@@ -7,3 +7,22 @@ This package provides an interface between NQCModels.jl and the MACE code, allow
 **The current version of this package uses MACE v0.3.13 to evaluate models. Any models trained on later versions may lead to unexpected or incorrect results.**
 
 Currently, only the evaluation of forces and energies is supported. Models that yield additional information might cause errors. 
+
+## AtomsBase and AtomsCalculators
+
+Construct a model from an AtomsBase system and evaluate its energy and forces:
+
+```julia
+using MACEModels, AtomsBase, AtomsCalculators, Unitful
+
+system = isolated_system([:H => [0.0, 0.0, 0.0]u"Å",
+                          :H => [0.0, 0.0, 0.74]u"Å"])
+model = MACEModel(system, ["model.model"]; device="cpu")
+energy = AtomsCalculators.potential_energy(system, model)
+forces = AtomsCalculators.forces(system, model)
+```
+
+For a boxed system, `MACEModel(atoms, cell_vectors, periodicity, model_paths; kwargs...)`
+also accepts the inputs to `AtomsBase.atomic_system`. The calculator uses the
+species, positions, and cell of the system supplied for each evaluation. The
+`mobile_atoms` constructor keyword restricts the returned forces as in NQCModels.

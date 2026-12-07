@@ -2,6 +2,7 @@ using MACEModels
 using PythonCall
 using ProgressMeter
 using NQCDynamics, NQCModels, NQCBase, NQCDInterfASE
+using AtomsBase, AtomsCalculators, UnitfulAtomic
 using Test
 
 @info "Loading python modules - if things fail here, check CondaPkg is working, and whether MACE has had any changes."
@@ -78,6 +79,57 @@ end
         for i in eachindex(compare)
             @test compare[i]
         end
+    end
+
+    @testset "AtomsBase and AtomsCalculators" begin
+        st = structures[1]
+        system = NQCBase.System(st.atoms, st.positions, st.cell)
+        atoms = collect(system)
+        box = AtomsBase.cell_vectors(system)
+        pbcs = AtomsBase.periodicity(system)
+        ab_model = MACEModel(system, [model_path]; device="cpu", batch_size=2)
+        @test ab_model.atoms == st.atoms
+        @test ab_model.cell.vectors ≈ st.cell.vectors
+        @test ab_model.cell.periodicity == st.cell.periodicity
+        @test ab_model.mobile_atoms == collect(1:length(system))
+        @test ab_model.batch_size == 2
+
+        partial = AtomsBase.atomic_system(atoms, box, (true, false, true))
+        fixed_model = MACEModel(atoms, box, (true, false, true), [model_path];
+                                device="cpu", mobile_atoms=[1])
+        @test fixed_model.cell.periodicity == [true, false, true]
+        @test fixed_model.mobile_atoms == [1]
+        fixed_forces = austrip.(reduce(hcat, AtomsCalculators.forces(partial, fixed_model)))
+        @test fixed_forces[:, 2:end] == zeros(size(fixed_forces[:, 2:end]))
+        @test fixed_forces ≈ -NQCModels.derivative(fixed_model, NQCBase.Position(partial))
+
+        isolated = NQCBase.System(st.atoms, st.positions, InfiniteCell())
+        isolated_model = MACEModel(isolated, [model_path]; device="cpu")
+        @test isolated_model.cell isa InfiniteCell
+
+        changed_atoms = copy(atoms)
+        changed_atoms[1] = AtomsBase.Atom(:H, AtomsBase.position(system, 1))
+        changed_species = AtomsBase.atomic_system(changed_atoms, box, pbcs)
+        changed_cell = AtomsBase.atomic_system(atoms, 0.8 .* box, pbcs)
+        moved = NQCBase.System(st.atoms, structures[2].positions, st.cell)
+
+        for sys in (system, moved, partial, changed_cell, changed_species, isolated)
+            # Start from identical positions but the original species and cell.
+            AtomsCalculators.potential_energy(system, ab_model)
+            energy = austrip(AtomsCalculators.potential_energy(sys, ab_model))
+            forces = austrip.(reduce(hcat, AtomsCalculators.forces(sys, ab_model)))
+
+            # Force an independent evaluation through the NQCModels interface.
+            empty!(ab_model.last_eval_cache.input_structures)
+            expected_energy = NQCModels.potential(ab_model, NQCBase.Atoms(sys),
+                                                  NQCBase.Position(sys), NQCBase.Cell(sys))
+            expected_forces = -NQCModels.derivative(ab_model, NQCBase.Atoms(sys),
+                                                    NQCBase.Position(sys), NQCBase.Cell(sys))
+            @test energy ≈ expected_energy
+            @test forces ≈ expected_forces
+        end
+        @test austrip(AtomsCalculators.potential_energy(system, ab_model)) ≈ energies_mace[1] atol=1e-5
+        @test austrip.(reduce(hcat, AtomsCalculators.forces(system, ab_model))) ≈ forces_mace[1] atol=1e-5
     end
 end
 
