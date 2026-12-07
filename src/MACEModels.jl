@@ -20,7 +20,10 @@ using Unitful
 using UnitfulAtomic
 using NQCBase
 using Statistics
+using StaticArrays: SVector
 using NQCModels: NQCModels
+import AtomsBase
+import AtomsCalculators
 
 const torch = Ref{Py}()
 const mace_data = Ref{Py}()
@@ -60,7 +63,12 @@ mutable struct MACEPredictionCache{T}
     forces::AbstractVector{<:AbstractArray{T,3}}
     stress::AbstractVector{<:AbstractArray{T,3}}
     input_structures::AbstractVector
+    input_atoms::AbstractVector
+    input_cells::AbstractVector
 end
+
+MACEPredictionCache(energies, node_energy, forces, stress, input_structures) =
+    MACEPredictionCache(energies, node_energy, forces, stress, input_structures, [], [])
 
 """
 MACE interface with support for ensemble of models and batch size selection for potentially faster inference.
@@ -113,6 +121,8 @@ NQCModels.mobileatoms(model::MACEModel, n::Int) = model.mobile_atoms # Return al
     batch_size::Int=1,
     mobile_atoms::Vector{Int}=collect(1:length(atoms)),
 )
+    MACEModel(system::AtomsBase.AbstractSystem, model_paths::Vector{String}; kwargs...)
+    MACEModel(atoms, cell_vectors, periodicity, model_paths::Vector{String}; kwargs...)
     model_paths::Vector{String},
     device::Union{String, Vector{String}}="cpu",
     default_dtype::Type=Float64,
@@ -131,6 +141,10 @@ Interface to MACE machine learning interatomic potentials with support for ensem
 - `default_dtype::Type`: Default data type for PyTorch (usually Float32)
 - `batch_size::Int`: Batch size for inference. Can be set to `nothing` to always adapt batch size to the number of structures provided. Ring-polymer methods benefit from this.
 - `mobile_atoms::Vector{Int}`: Indices of mobile atoms in the system. Default is all atoms.
+
+An AtomsBase system, or a vector of AtomsBase atoms and a cell definition as
+accepted by `AtomsBase.atomic_system`, can be supplied instead of NQCBase atoms
+and cell. Positions are supplied to evaluation separately.
 """
 function MACEModel(
     atoms::Atoms,
@@ -221,6 +235,15 @@ function MACEModel(
     )
 
     return MACEModel(model_paths, models, device, torch_dtype, default_dtype, batch_size, cutoff_radius, starter_mace_cache, z_table, atoms, cell, 3, mobile_atoms)
+end
+
+function MACEModel(system::AtomsBase.AbstractSystem, model_paths::Vector{String}; kwargs...)
+    AtomsBase.n_dimensions(system) == 3 || throw(ArgumentError("MACE requires a three-dimensional system"))
+    return MACEModel(NQCBase.Atoms(system), NQCBase.Cell(system), model_paths; kwargs...)
+end
+
+function MACEModel(atoms::AbstractVector, cell_vectors, periodicity, model_paths::Vector{String}; kwargs...)
+    return MACEModel(AtomsBase.atomic_system(atoms, cell_vectors, periodicity), model_paths; kwargs...)
 end
 
 function Base.show(io::IO, model::MACEModel)
@@ -320,10 +343,16 @@ function predict!(
     # Reset default dtype for torch in case using another model changed it.
     torch[].set_default_dtype(mace_interface.torch_dtype)
 
-    if R != mace_interface.last_eval_cache.input_structures # Only predict if working on new structures
+    isa(cell, AbstractCell) ? cell = [cell for _ in 1:length(R)] : nothing
+    isa(atoms, Atoms) ? atoms = [atoms for _ in 1:length(R)] : nothing
+    atom_keys = [copy(a.numbers) for a in atoms]
+    cell_keys = [isa(c, InfiniteCell) ? nothing : (copy(c.vectors), copy(c.periodicity)) for c in cell]
+    cache = mace_interface.last_eval_cache
+    if R != cache.input_structures || atom_keys != cache.input_atoms || cell_keys != cache.input_cells
+        cache.input_structures = []
+        cache.input_atoms = []
+        cache.input_cells = []
         dataset = Vector{Any}(undef, length(R))
-        isa(cell, AbstractCell) ? cell = [cell for _ in 1:length(R)] : nothing # Always have atoms, positions and cell for each structure
-        isa(atoms, Atoms) ? atoms = [atoms for _ in 1:length(R)] : nothing
         for i in eachindex(R)
             config = mace_configuration_from_nqcd_configuration(atoms[i], cell[i], R[i]; dtype=mace_interface.default_dtype)
             dataset[i] = mace_data[].AtomicData.from_config(config, mace_interface.z_table, mace_interface.cutoff_radius)
@@ -337,7 +366,6 @@ function predict!(
             drop_last=false,
         )
         # Allocate results arrays for prediction
-        mace_interface.last_eval_cache.input_structures = deepcopy(R)
         mace_interface.last_eval_cache.energies = [zeros(mace_interface.default_dtype, length(mace_interface.models)) for i in eachindex(R)]
         mace_interface.last_eval_cache.forces = [zeros(mace_interface.default_dtype, mace_interface.ndofs, length(atoms[i]), length(mace_interface.models)) for i in eachindex(R)]
 
@@ -361,6 +389,9 @@ function predict!(
                 end
             end
         end
+        cache.input_structures = deepcopy(R)
+        cache.input_atoms = atom_keys
+        cache.input_cells = cell_keys
     end
 end
 
@@ -518,6 +549,26 @@ end
 NQCModels.potential(model::MACEModel, R::AbstractMatrix) = NQCModels.potential(model, model.atoms, R, model.cell)
 NQCModels.derivative(model::MACEModel, R::AbstractMatrix) = NQCModels.derivative(model, model.atoms, R, model.cell)
 NQCModels.derivative!(model::MACEModel, D::AbstractMatrix, R::AbstractMatrix) = NQCModels.derivative!(model, D, model.atoms, R, model.cell)
+
+AtomsCalculators.energy_unit(::MACEModel) = u"hartree"
+AtomsCalculators.length_unit(::MACEModel) = u"a0_au"
+
+AtomsCalculators.@generate_interface function AtomsCalculators.potential_energy(system::AtomsBase.AbstractSystem, model::MACEModel)
+    return NQCModels.potential(model, NQCBase.Atoms(system), NQCBase.Position(system), NQCBase.Cell(system)) * u"hartree"
+end
+
+AtomsCalculators.@generate_interface function AtomsCalculators.forces(system::AtomsBase.AbstractSystem, model::MACEModel)
+    mobile = model.mobile_atoms == collect(1:length(model.atoms)) ? (1:length(system)) : model.mobile_atoms
+    all(i -> 1 <= i <= length(system), mobile) || throw(ArgumentError("mobile atom indices must be valid for the evaluated system"))
+    predict!(model, NQCBase.Atoms(system), [NQCBase.Position(system)], NQCBase.Cell(system))
+    forces = get_forces_mean(model.last_eval_cache)
+    if mobile != 1:length(system)
+        selected_forces = zero(forces)
+        selected_forces[:, mobile] .= forces[:, mobile]
+        forces = selected_forces
+    end
+    return SVector{3}.(eachcol(forces .* u"hartree/a0_au"))
+end
 
 # Single structure evaluation with custom atoms and cell.
 function NQCModels.potential(model::MACEModel, atoms::Atoms, R::AbstractMatrix, cell::AbstractCell)
