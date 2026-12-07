@@ -2,7 +2,7 @@ using MACEModels
 using PythonCall
 using ProgressMeter
 using NQCDynamics, NQCModels, NQCBase, NQCDInterfASE
-using AtomsBase, AtomsCalculators, UnitfulAtomic
+using AtomsBase, AtomsCalculators, Unitful, UnitfulAtomic
 using Test
 
 @info "Loading python modules - if things fail here, check CondaPkg is working, and whether MACE has had any changes."
@@ -130,6 +130,22 @@ end
         end
         @test austrip(AtomsCalculators.potential_energy(system, ab_model)) ≈ energies_mace[1] atol=1e-5
         @test austrip.(reduce(hcat, AtomsCalculators.forces(system, ab_model))) ≈ forces_mace[1] atol=1e-5
+
+        shorter = AtomsBase.atomic_system(atoms[1:end-1], box, pbcs)
+        extra_atom = AtomsBase.Atom(:H, AtomsBase.position(system, 1) .+ [0.0, 0.0, 3.0]u"Å")
+        longer = AtomsBase.atomic_system([atoms; extra_atom], box, pbcs)
+        for sys in (shorter, longer)
+            computed = AtomsCalculators.forces(sys, ab_model)
+            expected = MACEModels.get_forces_mean(ab_model.last_eval_cache)
+            @test austrip.(reduce(hcat, computed)) ≈ expected
+            buffer = zero.(computed)
+            @test AtomsCalculators.forces!(buffer, sys, ab_model) ≈ computed
+            @test AtomsCalculators.calculate(AtomsCalculators.Forces(), sys, ab_model).forces ≈ computed
+            @test AtomsCalculators.calculate(AtomsCalculators.Energy(), sys, ab_model).energy ≈
+                  AtomsCalculators.potential_energy(sys, ab_model)
+        end
+        fixed_model.mobile_atoms[1] = length(system)
+        @test_throws ArgumentError AtomsCalculators.forces(shorter, fixed_model)
     end
 end
 

@@ -26,3 +26,5 @@ For a boxed system, `MACEModel(atoms, cell_vectors, periodicity, model_paths; kw
 also accepts the inputs to `AtomsBase.atomic_system`. The calculator uses the
 species, positions, and cell of the system supplied for each evaluation. The
 `mobile_atoms` constructor keyword restricts the returned forces as in NQCModels.
+The default all-mobile selection applies to every atom in each evaluated system;
+explicit subsets must contain valid indices for that system.

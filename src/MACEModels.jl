@@ -388,10 +388,10 @@ function predict!(
                     mace_interface.last_eval_cache.forces[evalcache_index+structure_index-1][:, :, model_index] .= forces[:, splitting[structure_index-1]:splitting[structure_index]-1] # last index -1 because Julia includes last index in a slice
                 end
             end
-            cache.input_structures = deepcopy(R)
-            cache.input_atoms = atom_keys
-            cache.input_cells = cell_keys
         end
+        cache.input_structures = deepcopy(R)
+        cache.input_atoms = atom_keys
+        cache.input_cells = cell_keys
     end
 end
 
@@ -553,12 +553,20 @@ NQCModels.derivative!(model::MACEModel, D::AbstractMatrix, R::AbstractMatrix) = 
 AtomsCalculators.energy_unit(::MACEModel) = u"hartree"
 AtomsCalculators.length_unit(::MACEModel) = u"a0_au"
 
-function AtomsCalculators.potential_energy(system::AtomsBase.AbstractSystem, model::MACEModel)
+AtomsCalculators.@generate_interface function AtomsCalculators.potential_energy(system::AtomsBase.AbstractSystem, model::MACEModel)
     return NQCModels.potential(model, NQCBase.Atoms(system), NQCBase.Position(system), NQCBase.Cell(system)) * u"hartree"
 end
 
-function AtomsCalculators.forces(system::AtomsBase.AbstractSystem, model::MACEModel)
-    forces = -NQCModels.derivative(model, NQCBase.Atoms(system), NQCBase.Position(system), NQCBase.Cell(system))
+AtomsCalculators.@generate_interface function AtomsCalculators.forces(system::AtomsBase.AbstractSystem, model::MACEModel)
+    mobile = model.mobile_atoms == collect(1:length(model.atoms)) ? (1:length(system)) : model.mobile_atoms
+    all(i -> 1 <= i <= length(system), mobile) || throw(ArgumentError("mobile atom indices must be valid for the evaluated system"))
+    predict!(model, NQCBase.Atoms(system), [NQCBase.Position(system)], NQCBase.Cell(system))
+    forces = get_forces_mean(model.last_eval_cache)
+    if mobile != 1:length(system)
+        selected_forces = zero(forces)
+        selected_forces[:, mobile] .= forces[:, mobile]
+        forces = selected_forces
+    end
     return SVector{3}.(eachcol(forces .* u"hartree/a0_au"))
 end
 
